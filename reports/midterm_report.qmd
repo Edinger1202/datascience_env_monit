@@ -7,6 +7,10 @@ date-format: "DD.MM.YYYY"
 lang: en
 format:
   html:
+    code-links:
+    - text: GitHub repository
+      icon: github
+      href: https://github.com/Edinger1202/datascience_env_monit
     theme: cosmo
     toc: true
     toc-location: left
@@ -27,12 +31,26 @@ execute:
 
 # Introduction
 
-# Sites and data
+Eddy-covariance towers measure the exchange of carbon, water and energy between ecosystems and the atmosphere, but most records cover only 5–20 years. This is too short to detect climate trends or to estimate how often extreme events occur. To place my five FLUXNET towers (AU-Whr, CN-Xi2, CZ-wet, IT-SR2, US-Mo3) in their long-term climate, I use the ERA5 reanalysis weather that is distributed with the FLUXNET data. It gives 45 complete years (1981–2025) of daily values at every tower.
+
+The full source code of this report and all scripts it uses are available at <https://github.com/Edinger1202/datascience_env_monit>. To reproduce it, clone the repository, open `datascience_env_monit.Rproj` in RStudio and render `reports/midterm_report.qmd`.
+
+I address two research questions:
+
+**RQ1 – Air temperature.** Have the annual mean and the annual maximum of daily mean air temperature (`TA_ERA`) increased since 1981, and has the annual maximum increased more than the annual mean? *Hypothesis:* Both increase because of global warming. The annual maximum increases faster, especially at the dry towers CN-Xi2 (semi-arid grassland) and AU-Whr (dry woodland), because a drier soil leaves less energy for evaporation and more for heating the air. This matters because hot days limit photosynthesis (GPP) at these towers.
+
+**RQ2 – Precipitation.** Has the wettest day of the year (annual maximum of daily precipitation, `P_ERA`) become wetter since 1981, while the annual precipitation sum has stayed the same? *Hypothesis:* The wettest day becomes wetter because warmer air can hold about 7 % more water vapour per °C (Clausius–Clapeyron relation). The annual sum changes little because it is controlled by large-scale circulation. This matters because heavy rain runs off instead of refilling soil moisture, which drives GPP at the water-limited towers.
+
+To answer these questions, I (1) compute annual series of each variable and statistic at all five towers, (2) test each series for non-stationarity with a trend test (Mann–Kendall with Sen's slope) and a change-point test (Pettitt), and (3) fit an extreme value distribution (GEV) to the annual maximum air temperature to estimate 10-, 20- and 50-year return levels.
+
+# Setup {.unnumbered}
+
+This section installs and loads the R packages and downloads the FLUXNET data for my five towers if they are not yet in `data/raw`. The report can therefore be rendered from a fresh clone of the repository.
 
 ```{r}
 #| label: setup
 packages_needed <- c("tidyverse", "here", "knitr", "zoo",
-                     "trend", "changepoint", "extRemes", "lmomco")
+                     "trend", "changepoint", "extRemes", "lmomco", "terra", "sf", "rnaturalearth", "rnaturalearthdata", "ggrepel", "dplyr")
 missing <- packages_needed[!packages_needed %in% installed.packages()]
 if (length(missing) > 0) install.packages(missing)
 invisible(lapply(packages_needed, library, character.only = TRUE))
@@ -54,12 +72,332 @@ if (!all(have_zip)) {
   status  <- xfun::in_dir(here(), system2(rscript, file.path("scripts", "get_my_towers.R")))
   if (status != 0) stop("Download failed. Run scripts/get_my_towers.R by hand.")
 }
+
+zips <- list.files(raw_dir, pattern = "_FLUXNET_.*\\.zip$", full.names = TRUE)
+```
+
+# Sites and data
+
+## Study sites
+
+Let's have a look into the 5 different sites. Where are the towers located? What is their ground cover etc.
+
+```{r}
+#| label: tbl-sites
+#| tbl-cap: "The five FLUXNET towers. IGBP = ecosystem type (EBF evergreen broadleaf forest, GRA grassland, WET wetland, ENF evergreen needleleaf forest, CRO cropland). Coordinates and elevation from the FLUXNET site information (BIF) files."
+read_bif <- function(zip) {
+  f <- grep("_BIF_", unzip(zip, list = TRUE)$Name, value = TRUE)
+  read_csv(unz(zip, f), col_types = cols(.default = "c")) |>
+    filter(VARIABLE %in% c("SITE_NAME", "IGBP", "LOCATION_LAT",
+                           "LOCATION_LONG", "LOCATION_ELEV")) |>
+    distinct(SITE_ID, VARIABLE, .keep_all = TRUE) |>
+    select(SITE_ID, VARIABLE, DATAVALUE)
+}
+
+sites <- map(zips, read_bif) |> list_rbind() |>
+  pivot_wider(names_from = VARIABLE, values_from = DATAVALUE) |>
+  select(Site = SITE_ID, Name = SITE_NAME, IGBP,
+         Lat = LOCATION_LAT, Lon = LOCATION_LONG, `Elevation (m)` = LOCATION_ELEV)
+
+
+
+kable(sites)
+```
+
+To get a better idea where the towers are located, here a world map with the towers and their ground cover classification.
+
+```{r}
+#| label: fig-map
+#| fig-cap: "Location of the five FLUXNET towers"
+
+sites_sf <- sites |>
+  mutate(Lat = as.numeric(Lat), Lon = as.numeric(Lon)) |>
+  st_as_sf(coords = c("Lon", "Lat"), crs = 4326)
+
+world <- ne_countries(scale = "medium", returnclass = "sf")
+
+ggplot() +
+  geom_sf(data = world, fill = "grey90", colour = "grey60", linewidth = 0.2) +
+  geom_sf(data = sites_sf, aes(colour = IGBP), size = 3) +
+  geom_text_repel(data = sites_sf, aes(label = Site, geometry = geometry),
+                  stat = "sf_coordinates", size = 3.5) +
+  labs(x = NULL, y = NULL, colour = "Ecosystem (IGBP)") +
+  theme_minimal()
+```
+
+## ERA5 Reanalysis Data
+
+Because the flux records are too short for trend and extreme value analysis, I use the ERA5 reanalysis (Hersbach et al., 2020) included in each FLUXNET archive. ERA5 is modelled past weather constrained by global observations, not measured at the tower. It provides daily values for 1981–2025 (45 years) at all five towers. I use daily mean air temperature (`TA_ERA`, °C) and daily precipitation (`P_ERA`, mm d⁻¹).
+
+Here we load the ERA5 data.
+
+```{r}
+#| label: read-era5
+read_era5_dd <- function(zip) {
+  f <- grep("_ERA5_DD_", unzip(zip, list = TRUE)$Name, value = TRUE)
+  read_csv(unz(zip, f), na = "-9999",
+           col_types = cols(TIMESTAMP = "c", .default = "d")) |>
+    mutate(site_id = sub("^[^_]+_([^_]+)_.*", "\\1", basename(zip)),
+           date    = as.Date(TIMESTAMP, format = "%Y%m%d"),
+           year    = as.integer(format(date, "%Y")))
+}
+
+zips <- list.files(raw_dir, pattern = "_FLUXNET_.*\\.zip$", full.names = TRUE)
+era  <- map(zips, read_era5_dd) |> list_rbind()
+```
+
+Only keep years with full set of data to make years comparable.
+
+```{r}
+#| label: complete-years
+complete_years <- era |>
+  filter(year >= 1981, year <= 2025) |>
+  group_by(site_id, year) |>
+  summarise(n_ok = sum(!is.na(TA_ERA) & !is.na(P_ERA)),
+            n_days = n(), .groups = "drop") |>
+  filter(n_ok == n_days, n_days >= 365)
+
+era <- semi_join(era, complete_years, by = c("site_id", "year"))
+count(complete_years, site_id)   
+```
+
+To get a nice overview of the two climatic variables, here are the "Walter-Lieth" diagrams for each tower location.
+
+```{r}
+#| label: fig-climate
+#| fig-cap: "Mean annual cycle 1981–2025 at the five towers (ERA5). Bars: mean monthly precipitation sum; line: mean monthly air temperature."
+#| fig-height: 6
+clim <- era |>
+  mutate(month = as.integer(format(date, "%m"))) |>
+  group_by(site_id, year, month) |>
+  summarise(TA = mean(TA_ERA), P = sum(P_ERA), .groups = "drop") |>
+  group_by(site_id, month) |>
+  summarise(TA = mean(TA), P = mean(P), .groups = "drop")
+
+ggplot(clim, aes(month)) +
+  geom_col(aes(y = P / 5), fill = "steelblue", alpha = 0.6) +
+  geom_line(aes(y = TA), colour = "firebrick", linewidth = 1) +
+  scale_y_continuous("Air temperature (°C)",
+                     sec.axis = sec_axis(~ . * 5, name = "Precipitation (mm per month)")) +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  facet_wrap(~ site_id, ncol = 3) +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5))
 ```
 
 # Methods
 
+## Annual series
+
+From the daily ERA5 data I computed four annual statistics per tower and year (n = 45): the annual mean and annual maximum of daily mean air temperature (`TA_mean`, `TA_max`), the annual precipitation sum (`P_sum`) and the annual maximum daily precipitation (`P_max`). Each series was plotted with a LOESS smoothing line (span = 0.75). Serial dependence was quantified with the lag-1 autocorrelation coefficient r1; \|r1\| \> 1.96/√45 ≈ 0.29 was considered significant (α = 0.05).
+
+## Tests for non-stationarity
+
+Each annual series was tested with two methods from the R package `trend`:
+
+- **Mann–Kendall test** for a monotonic trend, with the trend magnitude estimated by **Sen's slope**. The slope is reported per decade and as total change 1981–2025 (slope × 44 years).
+- **Pettitt test** for a single change point in the mean. The jump size is the mean after minus the mean before the change point.
+
+Results were considered significant at α = 0.05. Both tests assume independent observations, so their p-values are interpreted together with r1.
+
+## Extreme value analysis
+
+For the annual maximum air temperature (`TA_max`), I first computed empirical return periods with the Gringorten plotting position, p = (i − 0.44)/(n + 0.12) and T = 1/(1 − p), where i is the rank in ascending order. I then fitted a **Generalized Extreme Value (GEV)** distribution, which is the theoretical limit distribution for block maxima such as annual maxima. The GEV includes the Gumbel distribution as a special case (shape ξ = 0), so the shape parameter was estimated from the data rather than fixed. Parameters were estimated by **maximum likelihood** with the R package `extRemes`.The fit was checked with a Q-Q plot, a return-level plot with the observations, and a Kolmogorov–Smirnov test. Return levels for T = 10, 20 and 50 years are reported with 95 % confidence intervals (normal approximation). Full diagnostics are shown for CN-Xi2; for the other towers, parameters and return levels are given in a table.
+
 # Results
+
+## Annual series
+
+```{r}
+#| label: annual
+annual <- era %>%
+  group_by(site_id, year) %>%
+  summarise(
+    TA_mean = mean(TA_ERA),
+    TA_max = max(TA_ERA),
+    P_sum = sum(P_ERA),
+    P_max = max(P_ERA),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(
+    c(TA_mean, TA_max, P_sum, P_max), 
+    names_to = "stat", values_to = "value"
+  ) %>%
+  mutate(stat = factor(stat, levels = c("TA_mean", "TA_max", "P_sum","P_max")))
+  
+```
+
+## LOESS plot
+
+```{r}
+#| label: fig-annual
+#| fig-cap: "Annual series 1981–2025 at the five towers (ERA5). TA_mean / TA_max: annual mean / maximum of daily mean air temperature (°C); P_sum: annual precipitation (mm); P_max: wettest day of the year (mm d⁻¹). Lines: LOESS smoothing (span 0.75)."
+#| fig-height: 7
+stat_labels <- c(TA_mean = "Annual mean air temperature (°C)",
+                 TA_max  = "Annual maximum air temperature (°C)",
+                 P_sum   = "Annual precipitation (mm)",
+                 P_max   = "Wettest day of the year (mm d⁻¹)")
+
+ggplot(annual, aes(x = year, y = value, colour = site_id))+
+  geom_line(alpha = 0.4) +
+  geom_smooth(method = "loess", span = 0.75, se=FALSE) +
+  facet_wrap(~ stat, scales = "free_y", ncol = 2, labeller = labeller(stat = stat_labels)) +
+  labs(
+    x = NULL, y = NULL, colour = "Tower"
+  ) +
+  theme_bw()
+  
+
+```
+
+## Autocorrelation Lag-1
+
+```{r}
+#| label: tbl-acf
+#| tbl-cap: "Lag-1 autocorrelation (r1) of each annual series, 1981–2025. Values above about 0.29 (= 1.96/√45) are significant at α = 0.05."
+acf1 <- annual |>
+  group_by(site_id, stat) |>
+  summarise(r1 = acf(value, lag.max = 1, plot = FALSE)$acf[2], .groups = "drop")
+
+acf1 |>
+  pivot_wider(names_from = stat, values_from = r1) |>
+  kable(digits = 2)
+```
+
+Annual mean and maximum air temperature rise visibly at most towers, while the precipitation series fluctuate strongly from year to year without a clear direction (@fig-annual). Lag-1 autocorrelation is significant for the annual mean temperature at all five towers (r1 = 0.32–0.68) and for the annual maximum temperature at AU-Whr and CN-Xi2, but not for any precipitation series except a negative value for the wettest day at CN-Xi2 (@tbl-acf).
+
+## Trends and change points
+
+```{r}
+#| label: tests
+run_tests <- function(df) {
+  x  <- df$value
+  mk <- mk.test(x)
+  ss <- sens.slope(x)
+  pt <- pettitt.test(x)
+  cp <- as.integer(pt$estimate)            # last year before the jump
+  tibble(
+    mk_p       = mk$p.value,
+    sen_decade = ss$estimates * 10,        # per decade
+    sen_total  = ss$estimates * 44,        # 1981–2025
+    pettitt_p  = pt$p.value,
+    cp_year    = df$year[cp],
+    jump       = mean(x[(cp + 1):length(x)]) - mean(x[1:cp])
+  )
+}
+
+results <- annual |>
+  arrange(site_id, stat, year) |>
+  group_by(site_id, stat) |>
+  group_modify(~ run_tests(.x)) |>
+  ungroup() |>
+  left_join(acf1, by = c("site_id", "stat")) |>
+  mutate(agree = (mk_p < 0.05) == (pettitt_p < 0.05))
+```
+
+## Trend results
+
+```{r}
+#| label: tbl-tests
+#| tbl-cap: "Non-stationarity tests for each annual series (1981–2025, n = 45). Mann–Kendall p-value; Sen's slope per decade and total change 1981–2025; Pettitt p-value, change-point year (last year before the jump) and jump size (mean after − mean before). Units: °C for temperature, mm for annual precipitation, mm d⁻¹ for the wettest day. r1 = lag-1 autocorrelation. Significance level α = 0.05."
+results |>
+  arrange(stat, site_id) |>
+  select(Statistic = stat, Tower = site_id, r1,
+         `MK p` = mk_p, `Sen /decade` = sen_decade, `Total 1981–2025` = sen_total,
+         `Pettitt p` = pettitt_p, `Change year` = cp_year, Jump = jump,
+         `Methods agree` = agree) |>
+  kable(digits = c(0, 0, 2, 3, 2, 2, 3, 0, 2, 0))
+```
+
+The annual mean temperature increased significantly at all towers (Mann–Kendall p ≤ 0.001), by 0.24–0.49 °C per decade or 1.0–2.2 °C over 1981–2025, and the Pettitt test found a significant jump at every tower, mostly between 1997 and 2006 (@tbl-tests). The annual maximum temperature increased significantly at four towers (+1.4 to +2.6 °C); only US-Mo3 shows no change. At CN-Xi2 and CZ-wet the trend test is significant but the jump test is not (p = 0.055 and 0.084). Annual precipitation decreased significantly only at CN-Xi2 (−76 mm, both tests). The wettest day of the year shows no significant change at any tower.
+
+## Extreme value analysis
+
+```{r}
+#| label: evd-data
+evd_site <- "CN-Xi2"
+x <- annual |> filter(site_id == evd_site, stat == "TA_max") |> pull(value)
+n <- length(x)
+
+emp <- tibble(value = sort(x), rank = 1:n) |>
+  mutate(p = (rank - 0.44) / (n + 0.12),   # Gringorten plotting position
+         T = 1 / (1 - p))                  # return period (years)
+
+```
+
+```{r}
+#| label: evd-fit
+fit <- fevd(x, type = "GEV", method = "MLE")
+summary(fit)
+```
+
+```{r}
+#| label: fig-evd-diag
+#| fig-cap: "GEV fit to annual maximum daily mean air temperature at CN-Xi2 (ERA5, 1981–2025). Left: Q-Q plot of empirical vs. modelled quantiles. Right: return-level plot with 95 % confidence bounds; points are observations with Gringorten return periods."
+#| fig-height: 4
+par(mfrow = c(1, 2))
+plot(fit, type = "qq", main = "Q-Q plot")
+plot(fit, type = "rl", main = "Return levels")
+par(mfrow = c(1, 1))
+
+pars <- fit$results$par
+ks <- ks.test(x, function(q) pevd(q, loc = pars["location"],
+                                  scale = pars["scale"], shape = pars["shape"],
+                                  type = "GEV"))
+ks
+```
+
+```{r}
+#| label: tbl-evd
+#| tbl-cap: "GEV parameters (maximum likelihood) and return levels of annual maximum daily mean air temperature (°C) for T = 10, 20 and 50 years with 95 % confidence intervals (normal approximation), ERA5 1981–2025."
+gev_site <- function(df) {
+  f  <- fevd(df$value, type = "GEV", method = "MLE")
+  rl <- return.level(f, return.period = c(10, 20, 50), do.ci = TRUE)
+  p  <- f$results$par
+  tibble(location = p["location"], scale = p["scale"], shape = p["shape"],
+         RL10 = sprintf("%.1f (%.1f–%.1f)", rl[1, 2], rl[1, 1], rl[1, 3]),
+         RL20 = sprintf("%.1f (%.1f–%.1f)", rl[2, 2], rl[2, 1], rl[2, 3]),
+         RL50 = sprintf("%.1f (%.1f–%.1f)", rl[3, 2], rl[3, 1], rl[3, 3]))
+}
+
+annual |>
+  filter(stat == "TA_max") |>
+  group_by(Tower = site_id) |>
+  group_modify(~ gev_site(.x)) |>
+  kable(digits = 2)
+```
+
+The GEV fits the annual maximum temperature at CN-Xi2 well: the points follow the 1:1 line in the Q-Q plot and lie within the confidence bounds of the return-level curve (@fig-evd-diag), and the Kolmogorov–Smirnov test does not reject the GEV (D = 0.11, p = 0.63). The shape parameter is negative at all towers (ξ = −0.16 to −0.30), i.e. the distribution has an upper bound. The 50-year return level ranges from 26.8 °C at CZ-wet to 33.5 °C at AU-Whr (@tbl-evd). At CN-Xi2, the 95 % confidence interval widens from 1.6 °C for T = 10 years to 3.0 °C for T = 50 years.
 
 # Discussion
 
+**RQ1 – Air temperature.** The hypothesis is largely supported. The annual mean temperature increased at all five towers, and the annual maximum increased at four of them. As expected, the annual maximum increased more than the mean at the dry woodland AU-Whr (+2.6 vs. +1.0 °C) and also at IT-SR2, but at the semi-arid CN-Xi2 both increased by a similar amount. At the wetland CZ-wet the maximum increased less than the mean. This contrast fits the proposed mechanism: where water is available, evaporation buffers hot days. At US-Mo3 the annual maximum did not change, although the mean did.
+
+**RQ2 – Precipitation.** The hypothesis is not supported. The wettest day of the year did not become wetter at any tower. A Clausius–Clapeyron increase of about 7 % per °C would be only a few millimetres, which is small compared with the large year-to-year variability of single-day rainfall and difficult to detect in 45 years. The annual sum was stable except at CN-Xi2, where it decreased by about 76 mm. Combined with the warming, this means increasing water stress at this already water-limited grassland.
+
+**Agreement of methods and autocorrelation.** Both tests agree for 18 of 20 series. Where they disagree (annual maximum temperature at CN-Xi2 and CZ-wet), the change is better described as a gradual trend than as a single jump. Positive autocorrelation means that the 45 years are not independent and that both tests underestimate the variance, so the p-values are too small. For annual mean temperature the p-values are so low that the trends remain robust; much of the autocorrelation is itself caused by the trend.
+
+**Extreme values.** With 45 years of data, the 50-year return level lies beyond the longest observed period and is an extrapolation of the fitted curve; its confidence interval is therefore almost twice as wide as for the 10-year level. In addition, the GEV assumes stationarity, but the annual maximum temperature at CN-Xi2 increased by about 2.3 °C. The return levels therefore describe the average climate of 1981–2025 and underestimate the extremes to be expected today. A non-stationary GEV with a time-dependent location parameter would be a better approach.
+
+**Limitations.**
+
+1.  *ERA5 is not measured at the tower.* It is a gridded reanalysis, so it smooths local extremes, especially short, convective rainfall events and local topography. This probably explains part of the missing signal in the wettest day.
+2.  *Short record and non-stationarity.* 45 years are just enough for trend tests but short for 50-year return levels, and the significant trends violate the stationarity assumption of the extreme value analysis. In addition, `TA_max` is the maximum of the *daily mean* temperature, not of the daily maximum temperature, so real heat peaks are higher.
+
 # References
+
+## Data:
+
+Pastorello, G., Trotta, C., Canfora, E., et al. (2020). The FLUXNET2015 dataset and the ONEFlux processing pipeline for eddy covariance data. \*Scientific Data\*, 7, 225. https://doi.org/10.1038/s41597-020-0534-3
+
+Hersbach, H., Bell, B., Berrisford, P., et al. (2020). The ERA5 global reanalysis. \*Quarterly Journal of the Royal Meteorological Society\*, 146, 1999–2049. https://doi.org/10.1002/qj.3803
+
+- **AU-Whr**: Beringer, J., Arndt, S., Loew, M., Hinko-Najera, N. (2026): Whroo FLUXNET Release 2026_r1. Version 2026_r1. Terrestrial Ecosystem Research Network (TERN). (Dataset).
+
+- **IT-SR2**: Arriga, N., Goded, I., Grüning, C., Dell'Acqua, A., Matteucci, M. (2026). Fluxnet Archive Product from San Rossore 2, 2013–2025, FLUXNET, <https://hdl.handle.net/11676/xmKHyUZQfcLwolbWA7E2YEYg>
+
+- **CN-Xi2:** Chen, S. (2026). Fluxnet Archive Product from Xilinhot grassland site (X03), 2011–2020, FLUXNET, <https://hdl.handle.net/11676/Q9e9OH0qQmaJV4OiVUDW3BAV>
+
+- **US-Mo3**: Adam Schreiner-McGraw (2026), AmeriFlux FLUXNET-1F US-Mo3 LTAR CMRB Field 3 (CMRB BAU), Ver. v1.3_r1 (2016-2023), AmeriFlux AMP, (Dataset). <https://doi.org/10.17190/AMF/2229384>
+
+- **CZ-wet:** Dusek, J., Kivalov, S., Pavelka, M., Šigut, L., Jocher, G., Czerný, R., Staník, K., Stellner, S., Trusina, J. (2026). Fluxnet Archive Product from Trebon, 2006–2025, FLUXNET, <https://hdl.handle.net/11676/ezclJdsSs31JZaOdM4gbLbIn>
