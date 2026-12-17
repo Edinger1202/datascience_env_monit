@@ -4,3 +4,7 @@
 *.zip
 .envdata/
 data/
+.Rproj.user
+tower_sets_block4.csv
+.Rhistory
+*.Rhistory

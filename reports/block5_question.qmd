@@ -25,6 +25,10 @@ execute:
   message: false
 ---
 
+# Github:
+
+<https://github.com/Edinger1202/datascience_env_monit.git>
+
 # Question and hypothesis
 
 **Question:** At each of my five towers, is there a soil moisture threshold in the root zone (ERA5-Land `swvl2`, 7–28 cm) below which daily GPP decreases markedly?
@@ -40,7 +44,7 @@ I expect the threshold to be clearest at the driest towers, where soil moisture 
 ## Provenance
 
 |   | FLUXNET | ERA5-Land | WorldClim 2.1 |
-|------------------|------------------|------------------|------------------|
+|----|----|----|----|
 | **Variables** | GPP_NT_VUT_REF, TA_F, VPD_F, P_F, NEE_VUT_REF_QC | swvl2 (volumetric soil water, 7–28 cm), t2m | BIO1 (mean annual temperature), BIO12 (annual precipitation) |
 | **Spatial resolution** | tower footprint, roughly 100 m – 1 km | 0.1° (about 9 km), nearest grid cell | 5′ (about 9 km), grid cell containing the tower |
 | **Time resolution** | half-hourly, aggregated to daily | hourly, aggregated to daily means (UTC days) | climate normal, one value per tower |
