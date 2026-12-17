@@ -1,0 +1,65 @@
+---
+title: "Trends and extremes in the climate of five FLUXNET towers"
+subtitle: "Environmental Monitoring and Data Analysis – Mid-term report"
+author: "Timo Sanzol Rieth"
+date: today
+date-format: "DD.MM.YYYY"
+lang: en
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-location: left
+    toc-depth: 3
+    number-sections: true
+    code-fold: show
+    code-tools: true
+    code-summary: "Show code"
+    df-print: paged
+    fig-width: 8
+    fig-height: 5
+    embed-resources: true
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+# Introduction
+
+# Sites and data
+
+```{r}
+#| label: setup
+packages_needed <- c("tidyverse", "here", "knitr", "zoo",
+                     "trend", "changepoint", "extRemes", "lmomco")
+missing <- packages_needed[!packages_needed %in% installed.packages()]
+if (length(missing) > 0) install.packages(missing)
+invisible(lapply(packages_needed, library, character.only = TRUE))
+```
+
+```{r}
+#| label: get-data
+my_sites <- c("AU-Whr", "CN-Xi2", "CZ-wet", "IT-SR2", "US-Mo3")
+raw_dir  <- here("data", "raw")
+
+# Is there a FLUXNET zip for every tower?
+have_zip <- sapply(my_sites, function(s)
+  length(list.files(raw_dir, pattern = paste0("_", s, "_FLUXNET_.*\\.zip$"))) > 0)
+
+# If not: run the download script from the project folder
+if (!all(have_zip)) {
+  message("Downloading: ", paste(my_sites[!have_zip], collapse = ", "))
+  rscript <- file.path(R.home("bin"), "Rscript")
+  status  <- xfun::in_dir(here(), system2(rscript, file.path("scripts", "get_my_towers.R")))
+  if (status != 0) stop("Download failed. Run scripts/get_my_towers.R by hand.")
+}
+```
+
+# Methods
+
+# Results
+
+# Discussion
+
+# References
